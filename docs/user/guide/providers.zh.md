@@ -235,6 +235,10 @@ Pi-ai 的 `input` 接受 `text` 和 `image`，且只作用于该模型。显式�
 
 模型页把这类提供商与你自己的提供商并列列出，打开后显示部署方为它配置的设置。它不能在此删除。你可以为它填写自己的 API 密钥；修改其他字段会在保存时被拒绝，因为该提供商保存在部署方的文件中。你自己的提供商仍保存在 profile 的文件中，部署方替换其文件时不受影响。一个提供商 ID 只对应一份配置，因此两个文件使用同一个 ID 时，部署方的条目生效，你的同 ID 提供商不显示，待部署方移除其条目后重新生效。部署方若要提供你自己也可能配置的厂商，应给条目使用独立的 ID 并设置显示名称。只有与内置提供商同名的 ID 才取得该提供商的地址和模型；其他 ID 需要像示例那样声明 `api`、`baseURL` 和 `models`。
 
+### Headless 默认模型
+
+headless profile（`dsh --profile headless`）自带提供商和默认模型：内置 `huggingface` 提供商上的 `deepseek-ai/DeepSeek-V4.1-Flash-1214`，使用 `HF_TOKEN` 认证。它的 `huggingface` 提供商只列出这一个模型。要让 headless 任务改用其他模型，请在 `$DSH_HOME/profiles/headless/cordis.patch.yml` 或 `--patch` 覆盖文件中覆盖 `agent-default-model` 行及其指向的 `llm-pi-ai` 提供商。[headless 参考](../../../packages/bundle/headless/README.zh.md#credentials)负责凭据规则。
+
 ## 排错
 
 - **`MISSING_CREDENTIAL`**：通过模型页存储提供商密钥，或提供被引用的环境变量。

@@ -11,6 +11,29 @@
     personaPrefix: >-
       You are a coding agent powered by the {{model}} model.
 
+# Headless runs one fixed model: DeepSeek V4.1 Flash 1214 through the Hugging Face router.
+# The installed pi-ai catalog predates this release, so the route lists it explicitly.
+- id: llm-pi-ai
+  config:
+    providers:
+      huggingface:
+        apiKeyEnv: HF_TOKEN
+        api: openai-completions
+        baseURL: https://router.huggingface.co/v1
+        models:
+          - id: deepseek-ai/DeepSeek-V4.1-Flash-1214
+            name: DeepSeek V4.1 Flash 1214
+            contextWindow: 1048576
+            maxTokens: 384000
+            input: [text, image]
+            compat:
+              supportsStrictMode: true
+
+- id: agent-default-model
+  config:
+    provider: huggingface
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+
 # Session adoption reads the registry's projection. An earlier bundle may supply its default.
 - id: agent-preset-registry
   disabled: false

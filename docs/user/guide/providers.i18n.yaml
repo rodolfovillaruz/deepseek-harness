@@ -38,6 +38,9 @@
 /configure-models/advanced-configuration/providers-supplied-by-a-deployment:
   en: 0b73233f039e4818
   zh: d377cca36fdc812f
+/configure-models/advanced-configuration/headless-default-model:
+  en: b578cd83d06d849f
+  zh: 6f697e8d254f09cf
 /configure-models/troubleshooting:
   en: 41bc83a17e81cbdc
   zh: 278f81e32550272c

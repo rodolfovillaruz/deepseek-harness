@@ -53,9 +53,11 @@ agent 会完成该任务，把提供方的每个非空推理（reasoning）增�
 <a id="credentials"></a>
 ### 凭据
 
+随附的 headless profile 通过 Hugging Face router（[`dsh-llm-pi-ai`](../../llm/llm-pi-ai/README.zh.md) 的 `huggingface` 路由）在 `deepseek-ai/DeepSeek-V4.1-Flash-1214` 上运行每个任务，因此运行需要 `HF_TOKEN`；缺少它时，运行以 `MISSING_CREDENTIAL` 退出并指明 `huggingface` 路由。要改用其他模型，请在 `--patch` 覆盖文件中覆盖 `agent-default-model` 行。
+
 随附的 headless profile 禁用托管凭据存储，以及依赖它的 authorization 和 DeepSeek account 消费方。API 密钥路由依次使用启动环境、`<运行命令的目录>/.env` 和 `$DSH_HOME/.env`。GUI 保存的密钥和登录凭据不会被使用，存储文件保持原样。需要已保存登录凭据的提供方会失败，除非恢复存储认证；AWS profile 等提供方外部凭据链仍然可用。
 
-DeepSeek Search 与 Fetch API [跟随会话的 DeepSeek 凭据](../../web/web-deepseek-api/README.zh.md#authentication)。在随附的 headless profile 中，它们将 DeepSeek 模型路由的 `DEEPSEEK_API_KEY` 发往该路由的 origin，因此无需登录。没有该密钥时，模型请求不包含 `web_search`。
+DeepSeek Search 与 Fetch API [跟随会话的 DeepSeek 凭据](../../web/web-deepseek-api/README.zh.md#authentication)。会话在 DeepSeek 模型路由上运行时，它们将该路由的 `DEEPSEEK_API_KEY` 发往该路由的 origin，因此无需登录。使用默认的 Hugging Face 模型或没有该密钥时，模型请求不包含 `web_search`。
 
 启动变量为空时，请取消导出该变量，让 `.env` 后备生效；已导出的空值会遮蔽后备值。
 
@@ -129,7 +131,7 @@ runner 等待整个应用结算（`ctx.get('loader')?.await()`），确保已组
 
 ### 基于 base 的 patch 内容
 
-patch 叠加在 `dsh-base` 之上：继承投影缓存与共享 PTC 运行时，在基础 `system-prompt` 行上设置编码 persona 前缀与独立的 cwd 后缀，继承原生工具执行，并支持 [PTC overlay](../../../apps/cli/config/examples/ptc.yml)，禁用共享的 HMR（热模块替换）行，按已有配置启用基础组合包中的 [agent preset 注册表](../../preset/agent-preset-registry/README.zh.md)，并挂载启动提供方与 runner。注册表维护沿用所读取的 `agentPreset` 投影。缓存为每个已持久化的一次性会话写入检查点，供后续消费方使用；其持久性屏障会在发布缓存行前 flush 所覆盖的日志前缀，因此可能拆分原本会合并的 JSONL 连续段。启动提供方（[`src/startup.ts`](src/startup.ts)）注入 `ctx.cmdlineArgs`（[`dsh-cmdline`](../../boot/cmdline/README.zh.md)），读取任务和调用选项、打印应用自己的 `--help`，并提供 `headlessStartup`；runner 从延迟配置读取任务、Session 标识与输出模式。它直接从 `headlessStartup` 读取显式 CLI 权限预设与审批策略，以 runner 配置作为默认值。sandbox-policy 行也等待此服务，在保留基础模式和工作区默认值的同时接收显式目录授权。
+patch 叠加在 `dsh-base` 之上：继承投影缓存与共享 PTC 运行时，在基础 `system-prompt` 行上设置编码 persona 前缀与独立的 cwd 后缀，向 `llm-pi-ai` 行添加只含一个模型的 `huggingface` 路由并让 `agent-default-model` 指向它，继承原生工具执行，并支持 [PTC overlay](../../../apps/cli/config/examples/ptc.yml)，禁用共享的 HMR（热模块替换）行，按已有配置启用基础组合包中的 [agent preset 注册表](../../preset/agent-preset-registry/README.zh.md)，并挂载启动提供方与 runner。注册表维护沿用所读取的 `agentPreset` 投影。缓存为每个已持久化的一次性会话写入检查点，供后续消费方使用；其持久性屏障会在发布缓存行前 flush 所覆盖的日志前缀，因此可能拆分原本会合并的 JSONL 连续段。启动提供方（[`src/startup.ts`](src/startup.ts)）注入 `ctx.cmdlineArgs`（[`dsh-cmdline`](../../boot/cmdline/README.zh.md)），读取任务和调用选项、打印应用自己的 `--help`，并提供 `headlessStartup`；runner 从延迟配置读取任务、Session 标识与输出模式。它直接从 `headlessStartup` 读取显式 CLI 权限预设与审批策略，以 runner 配置作为默认值。sandbox-policy 行也等待此服务，在保留基础模式和工作区默认值的同时接收显式目录授权。
 
 ### 退出映射
 

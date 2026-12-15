@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.3.0-rc.2/headless-huggingface-default-model/guide.md
+/:
+  en: 4956ba64fa2baf25
+  zh: ac37081225f7569d
+/headless-runs-on-deepseek-v4-1-flash-1214-through-hugging-face:
+  en: 56a75ab792d282ed
+  zh: f85a837c43fbf8eb
+/headless-runs-on-deepseek-v4-1-flash-1214-through-hugging-face/change:
+  en: bb32e5dd1d184b66
+  zh: 67aa5d244ac03e20
+/headless-runs-on-deepseek-v4-1-flash-1214-through-hugging-face/migration:
+  en: c0ade37bb5afe2eb
+  zh: b3869e80096453e1
