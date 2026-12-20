@@ -25,10 +25,45 @@
 # verifies. The dsh-web Service carries plain HTTP, so a TLS-terminating proxy on the node must
 # serve https://dsh.yes.ph and forward to dsh-web.dsh.svc.cluster.local:8080.
 # See docs/user/guide/public-deployments.md.
+#
+# The agent has admin rights in the workloads namespace and runs kubectl there by default. Every
+# account in allowed-emails can therefore change any resource in workloads and read its Secrets,
+# and kubectl output, Secret values included, reaches Together AI. It has no rights in dsh, so it
+# cannot read this deployment's credentials or change its sign-in. workloads enforces the
+# restricted Pod Security Standard, so pods the agent creates cannot gain access to the node.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: dsh
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: workloads
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# Its token is mounted only into the dsh container, through the kube-token volume.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dsh-agent
+  namespace: dsh
+automountServiceAccountToken: false
+---
+# The built-in admin ClusterRole, bound in one namespace, grants control of that namespace's
+# resources, including its Roles and RoleBindings, but not its ResourceQuotas or the Namespace itself.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dsh-agent-admin
+  namespace: workloads
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin
+subjects:
+  - {kind: ServiceAccount, name: dsh-agent, namespace: dsh}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -88,6 +123,23 @@ data:
           name: ./google-login.mjs
           config:
             secretFile: /run/dsh-proxy/secret
+  kubeconfig: |
+    apiVersion: v1
+    kind: Config
+    clusters:
+      - name: in-cluster
+        cluster:
+          server: https://kubernetes.default.svc
+          certificate-authority: /var/run/secrets/dsh-kube/ca.crt
+    users:
+      - name: dsh-agent
+        user:
+          # Read again on each request, so the kubelet's renewals take effect.
+          tokenFile: /var/run/secrets/dsh-kube/token
+    contexts:
+      - name: workloads
+        context: {cluster: in-cluster, user: dsh-agent, namespace: workloads}
+    current-context: workloads
   google-login.mjs: |
     // Admits requests that the proxy container forwards after oauth2-proxy accepts them.
     import { timingSafeEqual } from 'node:crypto'
@@ -227,7 +279,8 @@ spec:
       labels:
         app.kubernetes.io/name: dsh-web
     spec:
-      # The agent runs shell commands, so the pod gets no cluster credentials.
+      serviceAccountName: dsh-agent
+      # The agent's token goes to the dsh container only, through the kube-token volume.
       automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
@@ -271,6 +324,30 @@ spec:
           volumeMounts:
             - {name: data, mountPath: /opt/dsh, subPath: app}
             - {name: tmp, mountPath: /tmp}
+        # Downloads kubectl on every start; keep its version within one minor version of the cluster.
+        - name: install-kubectl
+          image: node:24.24.0-bookworm
+          command: [/bin/sh, -euc]
+          args:
+            - |
+              arch="$(dpkg --print-architecture)"
+              base="https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/$arch"
+              cd /tmp
+              curl -fsSLo kubectl "$base/kubectl"
+              curl -fsSLo kubectl.sha256 "$base/kubectl.sha256"
+              echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c -
+              mkdir -p /opt/dsh/bin
+              install -m 0755 kubectl /opt/dsh/bin/kubectl
+          env:
+            - name: KUBECTL_VERSION
+              value: v1.37.1
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext: *restricted
+          volumeMounts:
+            - {name: data, mountPath: /opt/dsh, subPath: app}
+            - {name: tmp, mountPath: /tmp}
         # Creates the secret shared by the proxy container and the google-login plugin.
         - name: proxy-secret
           image: node:24.24.0-bookworm
@@ -310,6 +387,13 @@ spec:
           env:
             - name: HOME
               value: /home/node
+            - name: PATH
+              value: /opt/dsh/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            - name: KUBECONFIG
+              value: /etc/dsh/kubeconfig
+            # The shell sandbox cannot write to HOME, but can write to /tmp.
+            - name: KUBECACHEDIR
+              value: /tmp/kube-cache
             - name: TOGETHER_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -344,6 +428,7 @@ spec:
             - {name: data, mountPath: /workspace, subPath: workspace}
             - {name: config, mountPath: /etc/dsh, readOnly: true}
             - {name: proxy-secret, mountPath: /run/dsh-proxy, readOnly: true}
+            - {name: kube-token, mountPath: /var/run/secrets/dsh-kube, readOnly: true}
             - {name: tmp, mountPath: /tmp}
         - name: proxy
           image: nginx:alpine
@@ -393,6 +478,13 @@ spec:
           volumeMounts:
             - {name: google-login, mountPath: /etc/google-login, readOnly: true}
       volumes:
+        - name: kube-token
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
         - name: google-login
           secret:
             secretName: dsh-google-login
