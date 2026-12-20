@@ -1,0 +1,189 @@
+# DeepSeek Harness Web UI on Kubernetes: one user, one replica, persistent state.
+# Together AI, a third-party service, serves the default model and receives each request's
+# conversation, including file contents and command output the agent has read.
+#
+# Deploy:
+#   kubectl create namespace dsh
+#   kubectl -n dsh create secret generic dsh-credentials --from-literal=TOGETHER_API_KEY="$TOGETHER_API_KEY"
+#   kubectl apply -f deploy/kubernetes/dsh-web.yaml
+#   kubectl -n dsh rollout status deployment/dsh-web --timeout=15m
+#
+# Open:
+#   kubectl -n dsh port-forward deployment/dsh-web 3080:3080
+#   kubectl -n dsh logs deployment/dsh-web -c dsh | grep 'dsh web:'
+# The logged URL contains a login token; treat the pod log as a credential.
+#
+# dsh listens on the pod's loopback address, which port-forward reaches and other
+# pods cannot, so there is no Service. To publish it through an ingress, follow
+# docs/user/guide/public-deployments.md.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dsh
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dsh-data
+  namespace: dsh
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsh-config
+  namespace: dsh
+data:
+  together.patch.yml: |
+    - insert:
+        - id: llm-pi-ai-together
+          name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+          config:
+            provider: together
+            displayName: Together AI
+            apiKeyEnv: TOGETHER_API_KEY
+            api: openai-completions
+            baseURL: https://api.together.ai/v1
+            models:
+              # Absent from the pi-ai 1.10.0 catalog, so its properties are declared here.
+              - id: deepseek-ai/DeepSeek-V4.1-Flash-1214
+                name: DeepSeek V4.1 Flash 1214
+                contextWindow: 1000000
+                maxTokens: 384000
+                input: [text, image]
+                reasoningEfforts:
+                  off:
+                  high: high
+                compat:
+                  maxTokensField: max_tokens
+                  supportsReasoningEffort: false
+                  supportsStrictMode: false
+                  thinkingFormat: together
+              - id: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    - id: agent-default-model
+      config:
+        provider: together
+        model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsh-web
+  namespace: dsh
+  labels:
+    app.kubernetes.io/name: dsh-web
+spec:
+  # Sessions and settings live on one volume owned by one dsh process.
+  replicas: 1
+  strategy:
+    type: Recreate
+  # Covers the package download on first start.
+  progressDeadlineSeconds: 900
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dsh-web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dsh-web
+    spec:
+      # The agent runs shell commands, so the pod gets no cluster credentials.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Installs each version once; later restarts reuse it from the volume.
+        - name: install-dsh
+          image: node:24.24.0-bookworm
+          command: [/bin/sh, -euc]
+          args:
+            - |
+              target="/opt/dsh/$DSH_VERSION"
+              if [ -d "$target" ]; then
+                echo "dsh $DSH_VERSION is already installed"
+              else
+                rm -rf /opt/dsh/.staging
+                npm install --prefix /opt/dsh/.staging --cache /tmp/npm --no-audit --no-fund "@deepseek-ai/dsh@$DSH_VERSION"
+                mv /opt/dsh/.staging "$target"
+              fi
+              ln -sfn "$DSH_VERSION" /opt/dsh/current
+          env:
+            # Change this value to upgrade.
+            - name: DSH_VERSION
+              value: 0.3.0-rc.4
+            - name: HOME
+              value: /tmp
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 2Gi}
+          securityContext: &restricted
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: data, mountPath: /opt/dsh, subPath: app}
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: dsh
+          image: node:24.24.0-bookworm
+          command: [/opt/dsh/current/node_modules/.bin/dsh]
+          args: [web, --patch, /etc/dsh/together.patch.yml, --no-open, --port, "3080"]
+          workingDir: /workspace
+          env:
+            - name: HOME
+              value: /home/node
+            - name: TOGETHER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dsh-credentials
+                  key: TOGETHER_API_KEY
+          ports:
+            - {name: http, containerPort: 3080}
+          # Kubelet HTTP probes dial the pod IP, so the probes run inside the pod.
+          # Any HTTP response passes; an unauthenticated request receives 401.
+          startupProbe:
+            exec: &probe
+              command: [curl, --silent, --output, /dev/null, --max-time, "4", "http://127.0.0.1:3080/"]
+            periodSeconds: 3
+            timeoutSeconds: 5
+            failureThreshold: 40
+          readinessProbe:
+            exec: *probe
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec: *probe
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 4Gi}
+          securityContext: *restricted
+          volumeMounts:
+            - {name: data, mountPath: /opt/dsh, subPath: app, readOnly: true}
+            - {name: data, mountPath: /home/node, subPath: home}
+            - {name: data, mountPath: /workspace, subPath: workspace}
+            - {name: config, mountPath: /etc/dsh, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap:
+            name: dsh-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: dsh-data
+        - name: tmp
+          emptyDir: {}
