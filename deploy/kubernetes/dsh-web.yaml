@@ -5,15 +5,24 @@
 # Deploy:
 #   kubectl create namespace dsh
 #   kubectl -n dsh create secret generic dsh-credentials --from-literal=TOGETHER_API_KEY="$TOGETHER_API_KEY"
+#   kubectl -n dsh create secret generic dsh-google-login \
+#     --from-literal=client-id="$GOOGLE_CLIENT_ID" \
+#     --from-literal=client-secret="$GOOGLE_CLIENT_SECRET" \
+#     --from-literal=cookie-secret="$(openssl rand -hex 16)" \
+#     --from-literal=allowed-emails="$ALLOWED_EMAIL"
 #   kubectl apply -f deploy/kubernetes/dsh-web.yaml
 #   kubectl -n dsh rollout status deployment/dsh-web --timeout=15m
 #
-# Open:
-#   kubectl -n dsh logs deployment/dsh-web -c dsh | grep 'dsh web:'
-# The logged URL contains a login token; treat the pod log as a credential.
+# The Google OAuth client is a "Web application" client whose authorized redirect URI is
+# https://dsh.yes.ph/oauth2/callback. allowed-emails lists one address per line; every
+# listed account has full owner access, including shell commands in the pod.
 #
-# dsh listens on the pod's loopback address. The proxy container forwards the
-# dsh-web Service to it over plain HTTP, so a TLS-terminating proxy on the node must
+# Open https://dsh.yes.ph/ to sign in with Google, or https://dsh.yes.ph/oauth2/sign_out to
+# sign out. Google is the only sign-in method: launch tokens, QR codes, and device pairing are off.
+#
+# dsh listens on the pod's loopback address. The proxy container checks each request with
+# oauth2-proxy, then forwards it to dsh with a per-pod secret that the google-login plugin
+# verifies. The dsh-web Service carries plain HTTP, so a TLS-terminating proxy on the node must
 # serve https://dsh.yes.ph and forward to dsh-web.dsh.svc.cluster.local:8080.
 # See docs/user/guide/public-deployments.md.
 apiVersion: v1
@@ -68,6 +77,38 @@ data:
       config:
         provider: together
         model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+  google-login.patch.yml: |
+    # These rows own the launch token, QR, and device-pairing sign-in methods.
+    - id: authentication-token
+      disabled: true
+    - id: remote-connection
+      disabled: true
+    - insert:
+        - id: google-login
+          name: ./google-login.mjs
+          config:
+            secretFile: /run/dsh-proxy/secret
+  google-login.mjs: |
+    // Admits requests that the proxy container forwards after oauth2-proxy accepts them.
+    import { timingSafeEqual } from 'node:crypto'
+    import { readFileSync } from 'node:fs'
+
+    export const name = 'google-login'
+    export const inject = ['connection', 'connection.authentication']
+
+    export function apply(ctx, config) {
+      const expected = Buffer.from(readFileSync(config.secretFile, 'utf8').trim())
+      if (expected.length !== 64) throw new Error(`google-login: ${config.secretFile} must hold 64 hex characters`)
+      const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+      ctx.connection.authentication.register({
+        authenticate({ headers }) {
+          const value = headers instanceof Headers ? headers.get('x-dsh-proxy-secret') : headers['x-dsh-proxy-secret']
+          if (typeof value !== 'string') return undefined
+          const actual = Buffer.from(value)
+          return actual.length === expected.length && timingSafeEqual(actual, expected) ? peer : undefined
+        },
+      })
+    }
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -80,7 +121,7 @@ data:
     error_log /dev/stderr warn;
     events {}
     http {
-      # The login URL carries a token in its query string, so requests are not logged.
+      # The OAuth callback carries a code in its query string, so requests are not logged.
       access_log off;
       client_body_temp_path /tmp/client_body;
       proxy_temp_path /tmp/proxy;
@@ -94,21 +135,51 @@ data:
       server {
         listen 8080;
         client_max_body_size 0;
-        location / {
-          proxy_pass http://127.0.0.1:3080;
-          proxy_http_version 1.1;
+        # oauth2-proxy session cookies can exceed the default buffers.
+        large_client_header_buffers 8 16k;
+        proxy_buffer_size 32k;
+        proxy_buffers 8 32k;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+
+        location /oauth2/ {
+          proxy_pass http://127.0.0.1:4180;
+        }
+        location = /oauth2/auth {
+          internal;
+          proxy_pass http://127.0.0.1:4180;
+          proxy_pass_request_body off;
           proxy_set_header Host $http_host;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection $connection_upgrade;
-          # Browsers reach this listener only through HTTPS.
-          proxy_cookie_flags ~ secure;
-          proxy_buffering off;
-          proxy_request_buffering off;
-          proxy_read_timeout 1h;
-          proxy_send_timeout 1h;
+          proxy_set_header Content-Length "";
+        }
+        # Only the page itself redirects to Google; other requests receive 401.
+        location = / {
+          auth_request /oauth2/auth;
+          error_page 401 =302 /oauth2/start?rd=/;
+          include /run/dsh-proxy/upstream.conf;
+          # The redirect from Google marks this navigation cross-site, which dsh refuses.
+          proxy_set_header Sec-Fetch-Site none;
+          proxy_pass http://127.0.0.1:3080;
+        }
+        location / {
+          auth_request /oauth2/auth;
+          include /run/dsh-proxy/upstream.conf;
+          proxy_pass http://127.0.0.1:3080;
         }
       }
     }
+  # Copied beside the per-pod secret, then included by both dsh locations.
+  upstream.conf: |
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    # dsh does not need the Google session, so the agent's process never receives it.
+    proxy_set_header Cookie "";
+    proxy_buffering off;
+    proxy_request_buffering off;
 ---
 apiVersion: v1
 kind: Service
@@ -200,6 +271,24 @@ spec:
           volumeMounts:
             - {name: data, mountPath: /opt/dsh, subPath: app}
             - {name: tmp, mountPath: /tmp}
+        # Creates the secret shared by the proxy container and the google-login plugin.
+        - name: proxy-secret
+          image: node:24.24.0-bookworm
+          command: [/bin/sh, -euc]
+          args:
+            - |
+              umask 077
+              secret="$(openssl rand -hex 32)"
+              printf '%s' "$secret" > /run/dsh-proxy/secret
+              cp /etc/dsh-proxy/upstream.conf /run/dsh-proxy/upstream.conf
+              printf 'proxy_set_header X-Dsh-Proxy-Secret "%s";\n' "$secret" >> /run/dsh-proxy/upstream.conf
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          securityContext: *restricted
+          volumeMounts:
+            - {name: proxy-config, mountPath: /etc/dsh-proxy, readOnly: true}
+            - {name: proxy-secret, mountPath: /run/dsh-proxy}
       containers:
         - name: dsh
           image: node:24.24.0-bookworm
@@ -208,6 +297,8 @@ spec:
             - web
             - --patch
             - /etc/dsh/together.patch.yml
+            - --patch
+            - /etc/dsh/google-login.patch.yml
             - --no-open
             - --port
             - "3080"
@@ -252,6 +343,7 @@ spec:
             - {name: data, mountPath: /home/node, subPath: home}
             - {name: data, mountPath: /workspace, subPath: workspace}
             - {name: config, mountPath: /etc/dsh, readOnly: true}
+            - {name: proxy-secret, mountPath: /run/dsh-proxy, readOnly: true}
             - {name: tmp, mountPath: /tmp}
         - name: proxy
           image: nginx:alpine
@@ -268,8 +360,44 @@ spec:
           securityContext: *restricted
           volumeMounts:
             - {name: proxy-config, mountPath: /etc/dsh-proxy, readOnly: true}
+            - {name: proxy-secret, mountPath: /run/dsh-proxy, readOnly: true}
             - {name: proxy-tmp, mountPath: /tmp}
+        - name: google-login
+          image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+          args:
+            - --provider=google
+            - --http-address=127.0.0.1:4180
+            - --redirect-url=https://dsh.yes.ph/oauth2/callback
+            - --client-secret-file=/etc/google-login/client-secret
+            - --cookie-secret-file=/etc/google-login/cookie-secret
+            - --authenticated-emails-file=/etc/google-login/allowed-emails
+            - --prompt=select_account
+            - --upstream=static://404
+            - --cookie-name=__Host-dsh-google
+            - --cookie-secure=true
+            - --cookie-samesite=lax
+            - --cookie-expire=168h
+            - --session-cookie-minimal=true
+            # Request lines include the OAuth code.
+            - --request-logging=false
+          env:
+            - name: OAUTH2_PROXY_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: dsh-google-login
+                  key: client-id
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext: *restricted
+          volumeMounts:
+            - {name: google-login, mountPath: /etc/google-login, readOnly: true}
       volumes:
+        - name: google-login
+          secret:
+            secretName: dsh-google-login
+        - name: proxy-secret
+          emptyDir: {medium: Memory}
         - name: config
           configMap:
             name: dsh-config
